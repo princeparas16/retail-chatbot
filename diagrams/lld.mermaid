@@ -1,0 +1,194 @@
+---
+title: "RetailIQ — Low-Level Design (LLD)"
+---
+graph TB
+
+    %% ══════════════════════════════════════════════════════════
+    %%  FILE-LEVEL MODULE GRAPH
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph FILES["📁  Module Dependencies"]
+        direction TB
+        MAIN_PY["main.py<br/>─────────────<br/>FastAPI app<br/>routes + CORS<br/>static file serving"]
+        GEMINI_PY["gemini_client.py<br/>─────────────<br/>Gemini client init<br/>TOOLS[] declarations<br/>SYSTEM_PROMPT<br/>chat() function<br/>_generate_with_retry()"]
+        TOOLS_PY["tools.py<br/>─────────────<br/>MongoDB connection<br/>6 query functions<br/>TOOL_MAP dict<br/>execute_tool()"]
+        SEED_PY["seed_data.py<br/>─────────────<br/>STORES list<br/>PRODUCTS list<br/>generate_inventory()<br/>main()"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  LIBRARIES / DEPENDENCIES
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph LIBS["📦  Python Libraries"]
+        direction LR
+        FASTAPI_LIB["fastapi<br/>FastAPI<br/>HTTPException<br/>FileResponse"]
+        PYDANTIC_LIB["pydantic<br/>BaseModel"]
+        GENAI_LIB["google.genai<br/>Client<br/>types.Tool<br/>types.FunctionDeclaration<br/>types.Schema<br/>types.Content<br/>types.Part<br/>types.FunctionResponse"]
+        PYMONGO_LIB["pymongo<br/>MongoClient"]
+        DOTENV_LIB["python-dotenv<br/>load_dotenv()"]
+        UVICORN_LIB["uvicorn<br/>ASGI server"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  DATA MODELS (Pydantic)
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph MODELS["📐  Data Models"]
+        direction LR
+        MSG["Message<br/>─────────────<br/>role: str<br/>content: str"]
+        CREQ["ChatRequest<br/>─────────────<br/>message: str<br/>history: list of Message"]
+        CRES["ChatResponse<br/>─────────────<br/>answer: str<br/>tool_used: str?<br/>tool_args: dict?<br/>data: dict?"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  API ENDPOINTS
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph ENDPOINTS["🌐  API Endpoints"]
+        direction LR
+        EP_ROOT["GET /<br/>─────────────<br/>Serves index.html<br/>via FileResponse"]
+        EP_CHAT["POST /chat<br/>─────────────<br/>Input: ChatRequest<br/>Output: ChatResponse<br/>─────────────<br/>Guards:<br/>400 empty message<br/>500 missing API key"]
+        EP_HEALTH["GET /health<br/>─────────────<br/>Pings MongoDB<br/>Returns record count<br/>503 on failure"]
+        EP_SCHEMA["GET /schema<br/>─────────────<br/>Returns one<br/>sample document"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  GEMINI TOOL DECLARATIONS
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph TOOLDEFS["🤖  Gemini FunctionDeclarations  (6 tools)"]
+        direction TB
+        TD1["get_inventory<br/>─────────────<br/>params: store_id, category,<br/>product_name, min_qty, max_qty<br/>all optional"]
+        TD2["get_low_stock<br/>─────────────<br/>params: store_id, category<br/>all optional"]
+        TD3["get_store_summary<br/>─────────────<br/>params: store_id<br/>optional"]
+        TD4["search_products<br/>─────────────<br/>params: query_text<br/>required"]
+        TD5["get_top_products<br/>─────────────<br/>params: n, sort_by,<br/>store_id, category<br/>all optional"]
+        TD6["compare_stores<br/>─────────────<br/>params: none"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  TOOL IMPLEMENTATIONS (MongoDB queries)
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph TOOLIMPL["🔧  Tool Implementations  (tools.py)"]
+        direction TB
+        TI1["get_inventory()<br/>─────────────<br/>col.find(query)<br/>regex match on store/cat/name<br/>$gte/$lte on quantity<br/>sort: store_id, limit: 50"]
+        TI2["get_low_stock()<br/>─────────────<br/>col.find()<br/>$expr: $lte quantity reorder_level<br/>sort: store_id + quantity asc<br/>limit: 50"]
+        TI3["get_store_summary()<br/>─────────────<br/>col.aggregate()<br/>$group by store<br/>$sum: skus, qty<br/>$multiply: value<br/>$cond: low_stock_count"]
+        TI4["search_products()<br/>─────────────<br/>col.find($text) + textScore<br/>fallback: regex $or<br/>on product_name + category<br/>limit: 30"]
+        TI5["get_top_products()<br/>─────────────<br/>col.aggregate()<br/>$addFields: sort_value<br/>$sort desc → $limit n<br/>$project: inventory_value"]
+        TI6["compare_stores()<br/>─────────────<br/>delegates to<br/>get_store_summary(None)"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  ORCHESTRATOR FLOW
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph ORCH_FLOW["🧠  Orchestrator Flow  (gemini_client.py)"]
+        direction TB
+        O1["1. Build contents[]<br/>from history"]
+        O2["2. Append user message"]
+        O3["3. Call Gemini<br/>with tool schemas"]
+        O4{"4. Response has<br/>function_call?"}
+        O5["5a. Extract fn name + args<br/>→ execute_tool()<br/>→ append FunctionResponse<br/>→ loop back to step 3"]
+        O6["5b. Extract text<br/>→ return answer"]
+        O7["Rate-limit handler<br/>─────────────<br/>429 → retry 3×<br/>wait: 5s / 10s / 20s<br/>exhausted → ⚠️ message"]
+
+        O1 --> O2 --> O3 --> O4
+        O4 -->|"Yes"| O5
+        O5 -->|"loop max 3×"| O3
+        O4 -->|"No"| O6
+        O3 -.->|"429 error"| O7
+        O7 -.->|"retry"| O3
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  MONGODB SCHEMA
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph DBSCHEMA["🍃  MongoDB Schema"]
+        direction TB
+        COLLECTION["retail_db.inventory<br/>─────────────<br/>store_id: string<br/>store_name: string<br/>store_city: string<br/>product_id: string<br/>product_name: string<br/>category: string<br/>quantity: int<br/>price: float<br/>reorder_level: int<br/>last_updated: datetime"]
+        INDEXES_D["Indexes<br/>─────────────<br/>1. store_id (single)<br/>2. category (single)<br/>3. product_id (single)<br/>4. product_name + category (text)"]
+        STORES_D["5 Stores<br/>─────────────<br/>S001 Downtown Flagship NY<br/>S002 Westside Mall LA<br/>S003 Lakeside Outlet CHI<br/>S004 Midtown Central HOU<br/>S005 Harbor View SEA"]
+        CATS_D["6 Categories<br/>─────────────<br/>Apparel<br/>Electronics<br/>Footwear<br/>Groceries<br/>Home & Kitchen<br/>Sports"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  FRONTEND COMPONENTS
+    %% ══════════════════════════════════════════════════════════
+
+    subgraph FE_DETAIL["🖥️  Frontend Internals  (index.html)"]
+        direction TB
+        FE_CHAT["Chat Area<br/>─────────────<br/>User/assistant bubbles<br/>Markdown formatting<br/>Typing 3-dot animation"]
+        FE_TOOL_BADGE["Tool Badge<br/>─────────────<br/>⚡ get_low_stock<br/>Shown under AI reply"]
+        FE_TABLE["Data Panel<br/>─────────────<br/>Collapsible table<br/>Color-coded quantities<br/>qty-low (red) · qty-ok (green)"]
+        FE_SIDEBAR["Sidebar<br/>─────────────<br/>Health dots (🟢🔴)<br/>Record count<br/>6 suggestion buttons<br/>Clear button"]
+        FE_JS["JavaScript<br/>─────────────<br/>sendMessage()<br/>checkHealth() every 30s<br/>conversationHistory[]<br/>fetch POST /chat"]
+    end
+
+    %% ══════════════════════════════════════════════════════════
+    %%  CONNECTIONS
+    %% ══════════════════════════════════════════════════════════
+
+    %% File imports
+    MAIN_PY -->|"imports"| GEMINI_PY
+    MAIN_PY -->|"imports col"| TOOLS_PY
+    GEMINI_PY -->|"imports execute_tool"| TOOLS_PY
+
+    %% Library usage
+    MAIN_PY --> FASTAPI_LIB
+    MAIN_PY --> PYDANTIC_LIB
+    GEMINI_PY --> GENAI_LIB
+    GEMINI_PY --> DOTENV_LIB
+    TOOLS_PY --> PYMONGO_LIB
+    MAIN_PY --> UVICORN_LIB
+
+    %% Endpoints use models
+    EP_CHAT --> CREQ
+    EP_CHAT --> CRES
+    CREQ --> MSG
+
+    %% Tool defs → implementations
+    TD1 -.->|"maps to"| TI1
+    TD2 -.->|"maps to"| TI2
+    TD3 -.->|"maps to"| TI3
+    TD4 -.->|"maps to"| TI4
+    TD5 -.->|"maps to"| TI5
+    TD6 -.->|"maps to"| TI6
+
+    %% Tools → DB
+    TI1 & TI2 & TI3 & TI4 & TI5 & TI6 -->|"pymongo query"| COLLECTION
+    COLLECTION --- INDEXES_D
+    COLLECTION --- STORES_D
+    COLLECTION --- CATS_D
+
+    %% Frontend internals
+    FE_JS --> FE_CHAT
+    FE_JS --> FE_SIDEBAR
+    FE_CHAT --> FE_TOOL_BADGE
+    FE_CHAT --> FE_TABLE
+
+    %% Orchestrator → tools
+    O5 -->|"execute_tool()"| TOOLS_PY
+
+    %% ── Styles ────────────────────────────────────────────────
+    classDef fileNode     fill:#1a2030,stroke:#3b82f6,color:#93c5fd
+    classDef libNode      fill:#1a1525,stroke:#6366f1,color:#a5b4fc
+    classDef modelNode    fill:#1f1a10,stroke:#f59e0b,color:#fcd34d
+    classDef epNode       fill:#162028,stroke:#06b6d4,color:#67e8f9
+    classDef tdNode       fill:#1f1535,stroke:#8b5cf6,color:#c4b5fd
+    classDef tiNode       fill:#0f2020,stroke:#10b981,color:#6ee7b7
+    classDef orchNode     fill:#1e1b2e,stroke:#a78bfa,color:#e0d4fd
+    classDef dbNode       fill:#0f2020,stroke:#10b981,color:#6ee7b7
+    classDef feNode       fill:#1a1b2e,stroke:#6366f1,color:#c7d2fe
+
+    class MAIN_PY,GEMINI_PY,TOOLS_PY,SEED_PY fileNode
+    class FASTAPI_LIB,PYDANTIC_LIB,GENAI_LIB,PYMONGO_LIB,DOTENV_LIB,UVICORN_LIB libNode
+    class MSG,CREQ,CRES modelNode
+    class EP_ROOT,EP_CHAT,EP_HEALTH,EP_SCHEMA epNode
+    class TD1,TD2,TD3,TD4,TD5,TD6 tdNode
+    class TI1,TI2,TI3,TI4,TI5,TI6 tiNode
+    class O1,O2,O3,O4,O5,O6,O7 orchNode
+    class COLLECTION,INDEXES_D,STORES_D,CATS_D dbNode
+    class FE_CHAT,FE_TOOL_BADGE,FE_TABLE,FE_SIDEBAR,FE_JS feNode

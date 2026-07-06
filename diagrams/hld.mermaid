@@ -1,0 +1,90 @@
+---
+title: "RetailIQ — High-Level Design (HLD)"
+---
+graph TB
+
+    %% ── User ──────────────────────────────────────────────────
+    USER["👤 User<br/>Browser"]
+
+    %% ── Presentation Layer ────────────────────────────────────
+    subgraph PRESENTATION["🖥️  Presentation Layer"]
+        direction TB
+        CHAT_UI["Chat UI<br/>─────────────<br/>• Chat bubbles<br/>• Typing indicator<br/>• Tool badge<br/>• Data table"]
+        SIDEBAR["Sidebar<br/>─────────────<br/>• Health status<br/>• Suggestions<br/>• Clear button"]
+        HISTORY["Session State<br/>─────────────<br/>conversationHistory[]<br/>(in-memory JS array)"]
+    end
+
+    %% ── Application Layer ─────────────────────────────────────
+    subgraph APPLICATION["⚙️  Application Layer  (Python)"]
+        direction TB
+        API["REST API<br/>─────────────<br/>FastAPI + Uvicorn<br/>:8000<br/>─────────────<br/>POST /chat<br/>GET /health<br/>GET /schema<br/>GET /"]
+        ORCHESTRATOR["LLM Orchestrator<br/>─────────────<br/>gemini_client.py<br/>─────────────<br/>• Build prompt<br/>• Tool-call loop<br/>  (max 3 iterations)<br/>• Retry on 429<br/>  (5s → 10s → 20s)"]
+        QUERY_ENGINE["Query Engine<br/>─────────────<br/>tools.py<br/>─────────────<br/>execute_tool(name, args)<br/>↓<br/>6 MongoDB functions"]
+    end
+
+    %% ── Intelligence Layer ────────────────────────────────────
+    subgraph INTELLIGENCE["🤖  Intelligence Layer  (External)"]
+        direction TB
+        GEMINI["Google Gemini 2.5 Flash<br/>─────────────<br/>1. Read user question<br/>2. Pick tool + args<br/>3. Receive query result<br/>4. Write final answer"]
+        SCHEMAS["6 FunctionDeclarations<br/>─────────────<br/>get_inventory<br/>get_low_stock<br/>get_store_summary<br/>search_products<br/>get_top_products<br/>compare_stores"]
+    end
+
+    %% ── Data Layer ────────────────────────────────────────────
+    subgraph DATA["🍃  Data Layer  (Local)"]
+        direction TB
+        MONGODB["MongoDB 8.3<br/>localhost:27017<br/>─────────────<br/>retail_db.inventory<br/>150 documents"]
+        INDEXES["Indexes<br/>─────────────<br/>store_id<br/>category<br/>product_id<br/>text(name, category)"]
+        SEEDER["seed_data.py<br/>─────────────<br/>5 stores × 30 products<br/>20% low-stock simulation<br/>(run once)"]
+    end
+
+    %% ── Config ────────────────────────────────────────────────
+    subgraph CONFIG["🔑  Config"]
+        ENV[".env<br/>─────────────<br/>GEMINI_API_KEY<br/>MONGO_URI"]
+    end
+
+    %% ── Connections ───────────────────────────────────────────
+
+    %% User ↔ Presentation
+    USER -->|"Types question"| CHAT_UI
+    CHAT_UI -->|"Shows answer<br/>+ tool badge<br/>+ data table"| USER
+    SIDEBAR ---|part of| CHAT_UI
+    HISTORY ---|part of| CHAT_UI
+
+    %% Presentation → Application
+    CHAT_UI -->|"POST /chat<br/>{ message, history[] }<br/>───<br/>HTTP JSON"| API
+    SIDEBAR -->|"GET /health<br/>every 30s"| API
+    API -->|"ChatResponse<br/>{ answer, tool_used,<br/>tool_args, data }"| CHAT_UI
+
+    %% Application internal
+    API -->|"chat(message, history)"| ORCHESTRATOR
+    ORCHESTRATOR -->|"execute_tool(name, args)"| QUERY_ENGINE
+
+    %% Application → Intelligence
+    ORCHESTRATOR -->|"generateContent<br/>contents[] + tools[]<br/>───<br/>HTTPS"| GEMINI
+    GEMINI -->|"FunctionCall<br/>{ name, args }"| ORCHESTRATOR
+    SCHEMAS ---|"sent with<br/>every request"| GEMINI
+
+    %% Application → Data
+    QUERY_ENGINE -->|"pymongo<br/>find() / aggregate()<br/>───<br/>TCP :27017"| MONGODB
+    MONGODB -->|"JSON documents"| QUERY_ENGINE
+    MONGODB --- INDEXES
+    SEEDER -.->|"one-time<br/>insert_many()"| MONGODB
+
+    %% Config
+    ENV -.->|"loaded at startup<br/>python-dotenv"| ORCHESTRATOR
+    ENV -.->|"loaded at startup"| QUERY_ENGINE
+
+    %% ── Styles ────────────────────────────────────────────────
+    classDef userNode     fill:#1e1b2e,stroke:#a78bfa,color:#e0d4fd,stroke-width:2px
+    classDef feNode       fill:#1a1b2e,stroke:#6366f1,color:#c7d2fe
+    classDef beNode       fill:#1a2030,stroke:#3b82f6,color:#93c5fd
+    classDef aiNode       fill:#1f1535,stroke:#8b5cf6,color:#c4b5fd
+    classDef dbNode       fill:#0f2020,stroke:#10b981,color:#6ee7b7
+    classDef cfgNode      fill:#1f1a10,stroke:#f59e0b,color:#fcd34d
+
+    class USER userNode
+    class CHAT_UI,SIDEBAR,HISTORY feNode
+    class API,ORCHESTRATOR,QUERY_ENGINE beNode
+    class GEMINI,SCHEMAS aiNode
+    class MONGODB,INDEXES,SEEDER dbNode
+    class ENV cfgNode
